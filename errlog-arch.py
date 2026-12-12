@@ -113,8 +113,9 @@ def extract_title_and_date(md_path: Path):
         s = line.strip()
         if s.startswith("# "):
             title = s[2:].strip()
-        elif s.lower().startswith("- **date:**"):
-            date_str = s.split(":", 1)[1].strip()
+        elif "date:" in s.lower():
+            raw_val = s.split(":", 1)[1]
+            date_str = re.sub(r"\*+", "", raw_val).strip()
         if title != md_path.stem and date_str:
             break
 
@@ -122,12 +123,30 @@ def extract_title_and_date(md_path: Path):
         m = re.match(r"^(\d{4}-\d{2}-\d{2}(?:_\d{4})?)", md_path.name)
         if m:
             date_str = m.group(1).replace("_", " ")
-        else:
-            parts = md_path.parts
-            if len(parts) >= 3 and re.fullmatch(r"\d{4}", parts[-3]):
-                date_str = f"{parts[-3]}-{parts[-2]}"
 
     return title, date_str
+
+
+def resolve_log_target(target: str, archive_dir: Path):
+    entries = iter_log_files(archive_dir)
+    if target.isdigit():
+        num = int(target)
+        if 1 <= num <= len(entries):
+            return entries[num - 1]
+        return None
+
+    direct = archive_dir / target
+    if direct.exists() and direct.is_file():
+        return direct
+
+    t_low = target.lower()
+    for md in entries:
+        title, _ = extract_title_and_date(md)
+        if t_low == md.name.lower() or t_low == str(md.relative_to(archive_dir)).lower():
+            return md
+        if t_low in title.lower() or t_low in md.stem.lower():
+            return md
+    return None
 
 
 def ensure_archive_local(archive_dir: Path, repo_url: str):
@@ -239,6 +258,25 @@ def cmd_new(args, archive_dir: Path):
     commit_local(archive_dir, f"feat(log): add {rel}")
 
 
+def cmd_view(args, archive_dir: Path):
+    target_path = resolve_log_target(args.target, archive_dir)
+    if not target_path or not target_path.exists():
+        print(paint(f"[view] Could not find log matching '{args.target}'.", C.RED))
+        return
+
+    rel = target_path.relative_to(archive_dir)
+    content = target_path.read_text(encoding="utf-8", errors="ignore")
+    print(paint(f"\n--- {rel} ---", C.CYAN, bold=True))
+    for line in content.splitlines():
+        if line.startswith("# "):
+            print(paint(line, C.GREEN, bold=True))
+        elif line.startswith("## "):
+            print(paint(line, C.YELLOW, bold=True))
+        else:
+            print(line)
+    print(paint("-" * (len(str(rel)) + 8) + "\n", C.CYAN))
+
+
 def cmd_search(args, archive_dir: Path, keyword_mode: bool = False):
     query = args.query.strip().lower()
     words = [w for w in re.split(r"\s+", query) if w]
@@ -252,11 +290,12 @@ def cmd_search(args, archive_dir: Path, keyword_mode: bool = False):
             title_haystack = title.lower()
             if any(w in title_haystack for w in words):
                 matches += 1
-                date_label = f" ({date_str})" if date_str else ""
+                date_label = f" [{date_str}]" if date_str else ""
                 print(
-                    f"  {paint(title, C.GREEN, bold=True)}"
-                    f"{paint(date_label, C.YELLOW)}"
-                    f" -> {paint(str(rel), C.CYAN)}"
+                    f"  {paint(f'{matches}.', C.MAGENTA, bold=True)} "
+                    f"{paint(title, C.GREEN, bold=True)}"
+                    f"{paint(date_label, C.YELLOW)} "
+                    f"{paint(f'({rel.name})', C.DIM)}"
                 )
         else:
             lines = md.read_text(encoding="utf-8", errors="ignore").splitlines()
@@ -282,41 +321,18 @@ def cmd_list(args, archive_dir: Path):
     for idx, md in enumerate(entries, start=1):
         title, date_str = extract_title_and_date(md)
         rel = md.relative_to(archive_dir)
-        year_part = md.parts[-3] if len(md.parts) >= 3 and re.fullmatch(r"\d{4}", md.parts[-3]) else ""
-        date_display = date_str or year_part or "unknown-date"
+        date_display = date_str or "unknown-date"
         print(
             f"  {paint(f'{idx:2d}.', C.MAGENTA, bold=True)} "
             f"{paint(f'[{date_display}]', C.YELLOW)} "
             f"{paint(title, C.GREEN, bold=True)} "
-            f"{paint(f'({rel})', C.DIM)}"
+            f"{paint(f'({rel.name})', C.DIM)}"
         )
     print()
 
 
-def resolve_delete_target(target: str, archive_dir: Path):
-    entries = iter_log_files(archive_dir)
-    if target.isdigit():
-        num = int(target)
-        if 1 <= num <= len(entries):
-            return entries[num - 1]
-        return None
-
-    direct = archive_dir / target
-    if direct.exists() and direct.is_file():
-        return direct
-
-    t_low = target.lower()
-    for md in entries:
-        title, _ = extract_title_and_date(md)
-        if t_low == md.name.lower() or t_low == str(md.relative_to(archive_dir)).lower():
-            return md
-        if t_low in title.lower() or t_low in md.stem.lower():
-            return md
-    return None
-
-
 def cmd_delete(args, archive_dir: Path):
-    target_path = resolve_delete_target(args.target, archive_dir)
+    target_path = resolve_log_target(args.target, archive_dir)
     if not target_path or not target_path.exists():
         print(paint(f"[delete] Could not find log matching '{args.target}'.", C.RED))
         return
@@ -350,11 +366,17 @@ def build_parser():
     epilog = paint(
         "Commands:\n"
         "  new <title> [-t tags] [-e|--empty]   Create log locally in nano (no auto-push/pull)\n"
-        "  search <word>                        Search log titles only (default)\n"
+        "  view <target>                        Display full log content\n"
+        "  search <word>                        Search log titles only (default, numbered)\n"
         "  search-keyword <text>                Search across full log contents\n"
         "  list                                 List all logs with dates/years and titles\n"
         "  delete <target> [-y]                 Delete a log entry\n"
-        "  sync [-m msg]                        Pull remote and push local changes/deletions\n",
+        "  sync [-m msg]                        Pull remote and push local changes/deletions\n\n"
+        "Target Shortcut (<target> for view / delete):\n"
+        "  You do NOT need the full title. Pass:\n"
+        "    1) A short word from the title/filename (matches first hit in sorted order, e.g. 'AHCI')\n"
+        "    2) The log's 1-based number from 'list' (full sorted archive order, not 'search' numbers)\n"
+        "    3) A relative file path inside the archive (e.g. '2026/12/2026-12-12_2138_...md')\n",
         C.DIM,
     )
     p = argparse.ArgumentParser(
@@ -378,6 +400,26 @@ def build_parser():
     n.add_argument("-t", "--tags", default="", help="Comma-separated tags (default template)")
     n.add_argument("-e", "--empty", action="store_true", help="Create minimal log with only title and date")
 
+    v = sub.add_parser(
+        "view",
+        help="Display log content using a short title word, 'list' number, or file path",
+        formatter_class=ColoredHelpFormatter,
+    )
+    v.add_argument(
+        "target",
+        help="Short word in title/filename, 1-based 'list' index, or relative path (no full title needed)",
+    )
+
+    sh = sub.add_parser(
+        "show",
+        help="Display log content using a short title word, 'list' number, or file path",
+        formatter_class=ColoredHelpFormatter,
+    )
+    sh.add_argument(
+        "target",
+        help="Short word in title/filename, 1-based 'list' index, or relative path (no full title needed)",
+    )
+
     s = sub.add_parser(
         "search",
         help="Search log titles by default (or pass --search-keyword for log contents)",
@@ -395,8 +437,15 @@ def build_parser():
 
     sub.add_parser("list", help="List all logs with their date/year and title", formatter_class=ColoredHelpFormatter)
 
-    d = sub.add_parser("delete", help="Delete a log entry", formatter_class=ColoredHelpFormatter)
-    d.add_argument("target", help="Entry number from 'list', title word, or relative file path")
+    d = sub.add_parser(
+        "delete",
+        help="Delete a log using a short title word, 'list' number, or file path",
+        formatter_class=ColoredHelpFormatter,
+    )
+    d.add_argument(
+        "target",
+        help="Short word in title/filename, 1-based 'list' index, or relative path (no full title needed)",
+    )
     d.add_argument("-y", "--yes", action="store_true", help="Skip confirmation prompt")
     d.add_argument("--no-push", action="store_true", help="Delete and commit locally without pushing")
 
@@ -404,7 +453,6 @@ def build_parser():
     sy.add_argument("-m", "--message", default="", help="Custom commit message")
 
     return p
-
 
 def main():
     parser = build_parser()
@@ -416,7 +464,9 @@ def main():
         cmd_new(args, archive_dir)
     else:
         ensure_archive_with_remote(archive_dir, args.repo)
-        if args.command == "search":
+        if args.command in ("view", "show"):
+            cmd_view(args, archive_dir)
+        elif args.command == "search":
             cmd_search(args, archive_dir, keyword_mode=args.search_keyword)
         elif args.command == "search-keyword":
             cmd_search(args, archive_dir, keyword_mode=True)
